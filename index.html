@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Bhoomi</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='5' fill='%23f2b8c6'/></svg>">
+<style>
+  :root {
+    --bg-deep: #0b0508;
+    --ivory: #fbf4ea;
+    --blush: #f2b8c6;
+    --champagne: #e8cfa0;
+    --rose: #c97c8e;
+    --lavender: #c7b5dc;
+    --burgundy: #4a1525;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg-deep);
+    overflow: hidden;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--ivory);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+  }
+  .ambient-glow {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 50% 48%, rgba(232, 207, 160, 0.05) 0%, transparent 48%),
+      radial-gradient(circle at 50% 50%, rgba(145, 52, 82, 0.11) 0%, rgba(199, 181, 220, 0.04) 50%, transparent 78%),
+      radial-gradient(ellipse at 50% 50%, transparent 66%, rgba(6, 2, 4, 0.55) 100%);
+    mix-blend-mode: screen;
+  }
+  .vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at 50% 48%, transparent 68%, rgba(8, 3, 6, 0.68) 100%);
+  }
+  .hud {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(clamp(16px, 3.5vh, 34px) + env(safe-area-inset-bottom, 0px));
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 1.8s ease, transform 1.8s ease;
+  }
+  .hud.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .hud button {
+    pointer-events: auto;
+    background: rgba(251, 244, 234, 0.06);
+    border: 1px solid rgba(232, 207, 160, 0.24);
+    color: rgba(251, 244, 234, 0.82);
+    padding: 5px 14px;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 0.68rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+  }
+  .hud button:hover {
+    background: rgba(242, 184, 198, 0.14);
+    border-color: rgba(242, 184, 198, 0.45);
+    color: var(--ivory);
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="ambient-glow"></div>
+<div class="vignette"></div>
+<div class="hud" id="hud">
+  <button id="replayBtn" type="button" aria-label="Replay reveal animation">Replay</button>
+</div>
+<audio id="bgm" src="music.mp3" autoplay loop preload="auto"></audio>
+
+<script>
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const isCompact = window.matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+const gl = cv.getContext('webgl', {
+  antialias: !isCompact,
+  alpha: false,
+  preserveDrawingBuffer: true,
+  powerPreference: 'high-performance'
+});
+const hud = document.getElementById('hud');
+const replayBtn = document.getElementById('replayBtn');
+
+let _s = 20261110;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+const PALETTE = {
+  blush:     [0.95, 0.72, 0.78],
+  ivory:     [0.98, 0.95, 0.90],
+  champagne: [0.91, 0.80, 0.58],
+  rose:      [0.80, 0.48, 0.56],
+  burgundy:  [0.34, 0.09, 0.17],
+  lavender:  [0.78, 0.71, 0.87],
+};
+
+const PTS = [], HAIR = [], CONN = [];
+const contourSamples = [];
+function put(arr, p, c, v, seed, flag) {
+  arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag);
+}
+
+// Portrait feature coordinates (normalized 0..1 from top-left of 1024x572 portrait.jpg)
+// Optical midpoint balancing left eye (0.33, 0.65), right eye (0.76, 0.52), brows, and bindi (0.666, 0.327)
+const FACE_CX = 0.52;
+const FACE_CY = 0.52;
+const WORLD_H = 2.38;
+let gridRows = isCompact ? 200 : 286;
+
+function buildSceneFromPortrait(img) {
+  // Sample at full native image resolution (1024x572) without downscaling
+  const SW = img.width;
+  const SH = img.height;
+  const off = document.createElement('canvas');
+  off.width = SW;
+  off.height = SH;
+  const ctx = off.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const { data } = ctx.getImageData(0, 0, SW, SH);
+
+  const lum = new Float32Array(SW * SH);
+  for (let i = 0; i < SW * SH; i++) {
+    const r = data[i * 4] / 255;
+    const g = data[i * 4 + 1] / 255;
+    const b = data[i * 4 + 2] / 255;
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+  }
+
+  // Sobel edge gradient for facial contours & hair strand direction
+  const edge = new Float32Array(SW * SH);
+  const gradX = new Float32Array(SW * SH);
+  const gradY = new Float32Array(SW * SH);
+  for (let y = 1; y < SH - 1; y++) {
+    for (let x = 1; x < SW - 1; x++) {
+      const idx = y * SW + x;
+      const gx =
+        -lum[(y - 1) * SW + (x - 1)] + lum[(y - 1) * SW + (x + 1)]
+        - 2 * lum[y * SW + (x - 1)] + 2 * lum[y * SW + (x + 1)]
+        - lum[(y + 1) * SW + (x - 1)] + lum[(y + 1) * SW + (x + 1)];
+      const gy =
+        -lum[(y - 1) * SW + (x - 1)] - 2 * lum[(y - 1) * SW + x] - lum[(y - 1) * SW + (x + 1)]
+        + lum[(y + 1) * SW + (x - 1)] + 2 * lum[(y + 1) * SW + x] + lum[(y + 1) * SW + (x + 1)];
+      gradX[idx] = gx;
+      gradY[idx] = gy;
+      edge[idx] = Math.min(1, Math.hypot(gx, gy) * 1.35);
+    }
+  }
+
+  const aspect = img.width / img.height;
+  const worldH = WORLD_H;
+  const worldW = worldH * aspect;
+
+  // Soft elliptical portrait mask: keeps full native composition crisp while gently feathering the outer border
+  function portraitMask(u, v) {
+    const dx = (u - 0.50) / 0.50;
+    const dy = (v - 0.50) / 0.50;
+    const d = Math.pow(Math.pow(Math.abs(dx), 2.8) + Math.pow(Math.abs(dy), 2.8), 1 / 2.8);
+    let m = 1.0 - smooth(0.87, 1.04, d);
+    // Keep the pink glittery star hair clip on the bottom-left gently preserved
+    const starBoost = Math.exp(-(((u - 0.05) / 0.08) ** 2 + ((v - 0.72) / 0.18) ** 2));
+    m = Math.max(m, starBoost * 0.90 * smooth(0.0, 0.035, u));
+    // Gentle outer edge feathering (top/bottom ~8%, sides ~5%) without cropping her face or hair
+    m *= smooth(0.0, 0.08, v) * (1.0 - smooth(0.91, 1.0, v));
+    m *= smooth(0.0, 0.045 - 0.02 * starBoost, u) * (1.0 - 0.85 * smooth(0.92, 1.0, u));
+    return clamp(m);
+  }
+
+  // Subtle anatomical 3D relief matched to her 3/4 gaze and angled nose bridge
+  function portraitDepth(u, v, l) {
+    const fdx = (u - FACE_CX) / 0.36;
+    const fdy = (v - FACE_CY) / 0.44;
+    const faceDome = Math.exp(-(fdx * fdx + fdy * fdy) * 0.95);
+    const nu = u - (0.58 + (v - 0.48) * 0.24);
+    const noseRidge = smooth(0.42, 0.60, v) * Math.exp(-((nu / 0.085) ** 2));
+    const leftEyeRecess = Math.exp(-(((u - 0.33) / 0.11) ** 2 + ((v - 0.64) / 0.09) ** 2));
+    const rightEyeRecess = Math.exp(-(((u - 0.76) / 0.09) ** 2 + ((v - 0.52) / 0.08) ** 2));
+    return 0.18 * faceDome + 0.085 * noseRidge - 0.025 * (leftEyeRecess + rightEyeRecess) + 0.05 * l - 0.07;
+  }
+
+  // Proximity to core facial features (both eyes, eyebrows, bindi, and nose bridge)
+  function coreFaceWeight(u, v) {
+    const leftEye = Math.exp(-(((u - 0.34) / 0.22) ** 2 + ((v - 0.54) / 0.27) ** 2) * 1.15);
+    const rightEye = Math.exp(-(((u - 0.75) / 0.16) ** 2 + ((v - 0.45) / 0.22) ** 2) * 1.15);
+    const bridge = Math.exp(-(((u - 0.58) / 0.18) ** 2 + ((v - 0.49) / 0.34) ** 2) * 1.05);
+    return Math.max(leftEye, rightEye, bridge);
+  }
+
+  // Exact native-resolution pixel sample from source photograph (zero softening)
+  function sampleRGB(u, v) {
+    const px = clamp(Math.round(u * (SW - 1)), 0, SW - 1);
+    const py = clamp(Math.round(v * (SH - 1)), 0, SH - 1);
+    const pix = py * SW + px;
+    const idx = pix * 4;
+    return [data[idx] / 255, data[idx + 1] / 255, data[idx + 2] / 255, pix];
+  }
+
+  function toWorld(u, v, z) {
+    return [(u - FACE_CX) * worldW, (FACE_CY - v) * worldH, z];
+  }
+
+  // Preserve full natural vibrancy, skin warmth, iris contrast, and bindi sharpness
+  function gradeColor(rgb, l, mask, coreW) {
+    const outerTone = l > 0.55 ? PALETTE.ivory : l > 0.25 ? PALETTE.blush : PALETTE.burgundy;
+    // Keep core facial colors ~98% pure photograph; gently harmonize only outer hair & border vignette
+    const tintAmt = 0.015 + 0.075 * (1.0 - coreW);
+    let c = mix3(rgb, outerTone, tintAmt);
+    // Gentle luminous highlight lift so point cloud feels vibrant rather than dimmed
+    c = [Math.min(1, c[0] * 1.03), Math.min(1, c[1] * 1.025), Math.min(1, c[2] * 1.02)];
+    if (l > 0.72 && coreW < 0.55 && rand() < 0.025) {
+      c = mix3(c, PALETTE.champagne, 0.30);
+    }
+    // Keep inner portrait 100% bright; melt outer rim smoothly into deep plum-black canvas
+    const fade = mask >= 0.88 ? 1.0 : smooth(0.02, 0.88, mask);
+    const bg = [0.043, 0.020, 0.031];
+    return mix3(bg, c, fade);
+  }
+
+  // 1a. High-density stratified jittered grid pass preserving native 1024x572 crispness
+  gridRows = isCompact ? Math.min(SH, 200) : Math.min(SH, 286);
+  const gridCols = Math.round(gridRows * aspect);
+  let placed = 0;
+  for (let gy = 0; gy < gridRows; gy++) {
+    for (let gx = 0; gx < gridCols; gx++) {
+      const u = clamp((gx + 0.5 + rnd(-0.28, 0.28)) / gridCols, 0.005, 0.995);
+      const v = clamp((gy + 0.5 + rnd(-0.28, 0.28)) / gridRows, 0.005, 0.995);
+      const mask = portraitMask(u, v);
+      if (mask < 0.03) continue;
+      // Keep skin continuous through the fade gradient; only dissolve into sparse particles at the very outermost edge
+      if (mask < 0.26 && rand() > mask / 0.26) continue;
+
+      const [r, g, b, idx] = sampleRGB(u, v);
+      const l = lum[idx];
+      const e = edge[idx];
+      const coreW = coreFaceWeight(u, v);
+      const z = portraitDepth(u, v, l) + rnd(-0.004, 0.004);
+      const pos = toWorld(u, v, z);
+      const col = gradeColor([r, g, b], l, mask, coreW);
+      const sway = 0.20 + 0.80 * (1.0 - coreW * 0.86);
+      const seed = clamp(rand() * 0.65 + (1.0 - e) * 0.25 + (1.0 - coreW) * 0.1, 0, 1);
+
+      put(PTS, pos, col, [sway, 0, 0], seed, 0);
+      placed++;
+
+      if (e > 0.22 && coreW < 0.50 && placed % 7 === 0) {
+        contourSamples.push({ pos, coreW, e });
+      }
+    }
+  }
+
+  // 1b. Extra micro-detail accent points over eyes, eyelashes, eyebrows, bindi, and hair edges
+  const detailTarget = isCompact ? 10000 : 15000;
+  let detailPlaced = 0;
+  let detailGuard = 0;
+  while (detailPlaced < detailTarget && detailGuard++ < detailTarget * 5) {
+    const u = rnd(0.03, 0.94);
+    const v = rnd(0.16, 0.88);
+    const mask = portraitMask(u, v);
+    if (mask < 0.40) continue;
+    const [r, g, b, idx] = sampleRGB(u, v);
+    const e = edge[idx];
+    const coreW = coreFaceWeight(u, v);
+    // Concentrate extra crispness on facial edges, lashes, irises, brows, bindi, and pink star clip
+    const isStar = u < 0.12 && v > 0.55 && v < 0.89;
+    if (!isStar && e < 0.16 && coreW < 0.55) continue;
+
+    const z = portraitDepth(u, v, lum[idx]) + rnd(-0.003, 0.003);
+    const pos = toWorld(u, v, z);
+    const col = gradeColor([r, g, b], lum[idx], mask, coreW);
+    const sway = 0.18 + 0.82 * (1.0 - coreW * 0.88);
+    const seed = clamp(rand() * 0.58 + (1.0 - e) * 0.25, 0, 1);
+    put(PTS, pos, col, [sway, 0, 0], seed, 0);
+    detailPlaced++;
+  }
+
+  // 2. Romantic floating light particles framing the portrait (kept behind facial plane)
+  const paletteList = [PALETTE.blush, PALETTE.ivory, PALETTE.champagne, PALETTE.rose, PALETTE.lavender];
+  const ambientCount = isCompact ? 2400 : 3600;
+  for (let i = 0; i < ambientCount; i++) {
+    const ang = rnd(0, TAU);
+    const rad = rnd(0.65, 1.95);
+    const px = Math.cos(ang) * rad * (worldW * 0.39);
+    const py = Math.sin(ang) * rad * (worldH * 0.49) + rnd(-0.10, 0.10);
+    const inCore = Math.hypot(px / (worldW * 0.45), py / (worldH * 0.48)) < 1.0;
+    const pz = inCore ? rnd(-0.85, -0.26) : rnd(-0.85, 0.44);
+    const baseCol = paletteList[Math.floor(rand() * paletteList.length)];
+    const brightness = rnd(0.32, 0.92) * smooth(2.05, 0.65, rad);
+    const col = [baseCol[0] * brightness, baseCol[1] * brightness, baseCol[2] * brightness];
+    // Flag >= 1.5 in aVec.x identifies floating stardust particles for dainty point size
+    put(PTS, [px, py, pz], col, [2.0, 0, 0], rand(), 0);
+    if (i % 4 === 0) contourSamples.push({ pos: [px, py, pz], coreW: 0, e: 0.5 });
+  }
+
+  // 3. Delicate diagonal/organic constellation connecting lines (CONN)
+  const bins = new Map();
+  const bh = 0.16;
+  contourSamples.forEach((s, i) => {
+    const k = Math.floor(s.pos[1] / bh);
+    if (!bins.has(k)) bins.set(k, []);
+    bins.get(k).push(i);
+  });
+  const connTarget = isCompact ? 3200 : 4500;
+  let made = 0;
+  let connGuard = 0;
+  while (made < connTarget && connGuard++ < 220000) {
+    const a = contourSamples[(rand() * contourSamples.length) | 0];
+    const row = bins.get(Math.floor(a.pos[1] / bh) + ((rand() * 5) | 0) - 2);
+    if (!row) continue;
+    const b = contourSamples[row[(rand() * row.length) | 0]];
+    const dx = b.pos[0] - a.pos[0];
+    const dy = b.pos[1] - a.pos[1];
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.15 || dist > 0.78) continue;
+    // Keep connecting lines gently behind the portrait plane
+    const z = Math.min(a.pos[2], b.pos[2]) - rnd(0.12, 0.34);
+    const cMix = mix3(
+      rand() < 0.5 ? PALETTE.rose : PALETTE.lavender,
+      PALETTE.champagne,
+      rnd(0.2, 0.85)
+    );
+    const intensity = rnd(0.38, 0.86);
+    const col = [cMix[0] * intensity, cMix[1] * intensity, cMix[2] * intensity];
+    put(CONN, [a.pos[0], a.pos[1], z], col, [0.85, 0, 0], rand(), 0);
+    put(CONN, [b.pos[0], b.pos[1], z], col, [0.85, 0, 0], rand(), 0);
+    made++;
+  }
+
+  // 4. Silky animated hair wisps along left temple/framing strands and right dark hair
+  const hairTarget = isCompact ? 1400 : 2000;
+  let hairCount = 0;
+  let hairGuard = 0;
+  while (hairCount < hairTarget && hairGuard++ < 70000) {
+    const onRight = rand() < 0.56;
+    const u = onRight ? rnd(0.87, 0.98) : rnd(0.02, 0.21);
+    const v = rnd(0.05, 0.92);
+    if (u < 0.125 && v > 0.53 && v < 0.92) continue;
+    const coreW = coreFaceWeight(u, v);
+    if (coreW > 0.32) continue;
+    if (u > 0.14 && u < 0.86 && v > 0.40) continue;
+    const mask = portraitMask(u, v);
+    if (mask < 0.22) continue;
+
+    const [r, g, b, idx] = sampleRGB(u, v);
+    const e = edge[idx];
+    if (e < 0.14) continue;
+
+    const gx = gradX[idx];
+    const gy = gradY[idx];
+    const glLen = Math.hypot(gx, gy) || 1;
+    let tx = -gy / glLen;
+    let ty = gx / glLen;
+    if (ty > 0) { tx = -tx; ty = -ty; }
+
+    const len = rnd(0.028, 0.078) * (rand() < 0.12 ? 1.5 : 1.0);
+    const vx = tx * len;
+    const vy = -ty * len;
+    const vz = rnd(-0.02, 0.02);
+
+    const z = portraitDepth(u, v, lum[idx]) + 0.01;
+    const pos = toWorld(u, v, z);
+    const baseCol = mix3([r, g, b], PALETTE.rose, 0.12);
+    const tipCol = mix3([r, g, b], lum[idx] > 0.40 ? PALETTE.champagne : PALETTE.lavender, 0.32);
+    const seed = rand();
+
+    put(HAIR, pos, baseCol, [vx, vy, vz], seed, 0);
+    put(HAIR, pos, tipCol, [vx, vy, vz], seed, 1);
+    hairCount++;
+  }
+}
+
+const VS = `
+attribute vec3 aPos, aCol, aVec;
+attribute vec2 aSF;
+uniform mat3 uR;
+uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uReveal, uIsHair;
+varying vec4 vC;
+
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  float rev = smoothstep(s * 0.42, s * 0.42 + 0.58, uReveal);
+  float scatter = (1.0 - rev) * (1.0 - rev);
+
+  vec3 p = aPos;
+  // Cinematic inward coalescence during reveal
+  p += scatter * 1.15 * vec3(
+    sin(s * 43.0 + 1.2) * 0.9,
+    cos(s * 31.0 + 0.7) * 0.9 + 0.25,
+    sin(s * 19.0) * 1.2 - 0.4
+  );
+
+  float sway = uIsHair > 0.5 ? 0.85 : aVec.x;
+  p += 0.018 * sway * flow(p, uT);
+  p += 0.005 * sway * flow(p * 3.7 + 4.0, uT * 1.9);
+  p += 0.0018 * sway * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));
+
+  if (uIsHair > 0.5) {
+    vec3 hv = aVec * uHair * (0.7 + 0.5 * sin(uT * 1.4 + s * 40.0));
+    hv += length(aVec) * 0.35 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+    p += tip * hv;
+  }
+
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x * uF / uAsp, (q.y + 0.03) * uF, (-q.z * 0.15 - uBias) * w, w);
+  float ptScale = aVec.x > 1.5 ? 0.70 : 1.0;
+  gl_PointSize = uPs * ptScale * 6.0 / w * (0.65 + 0.35 * rev);
+  vC = vec4(aCol, uAlpha * rev * (1.0 - 0.45 * tip));
+}`;
+
+const FS = `
+precision mediump float;
+varying vec4 vC;
+void main(){
+  gl_FragColor = vC;
+}`;
+
+function sh(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const loc = {};
+for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {};
+for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uReveal', 'uIsHair']) {
+  U[n] = gl.getUniformLocation(prog, n);
+}
+
+function buf(arr) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+  return { b, n: arr.length / 11 };
+}
+
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b);
+  const S = 44;
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF);  gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, S, 36);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, isCompact ? 1.75 : 2);
+  W = innerWidth;
+  H = innerHeight;
+  cv.width = Math.max(1, Math.round(W * DPR));
+  cv.height = Math.max(1, Math.round(H * DPR));
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize);
+resize();
+
+cv.addEventListener('webglcontextlost', e => e.preventDefault());
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+function updatePointerTarget(e) {
+  if (!W || !H) return;
+  mouse.tx = clamp(e.clientX / W * 2 - 1, -1, 1);
+  mouse.ty = clamp(e.clientY / H * 2 - 1, -1, 1);
+}
+addEventListener('pointerdown', e => {
+  if (e.target === replayBtn) return;
+  updatePointerTarget(e);
+});
+addEventListener('pointermove', updatePointerTarget);
+addEventListener('pointerup', e => {
+  if (e.pointerType === 'touch') {
+    mouse.tx = 0;
+    mouse.ty = 0;
+  }
+});
+addEventListener('pointercancel', () => {
+  mouse.tx = 0;
+  mouse.ty = 0;
+});
+addEventListener('pointerleave', () => {
+  mouse.tx = 0;
+  mouse.ty = 0;
+});
+
+let paused = false;
+let t = 0;
+let revealT = 0;
+let last = performance.now();
+let B = null;
+
+const bgm = document.getElementById('bgm');
+let fadeTimer = null;
+let audioStarting = false;
+
+function stopFade() {
+  if (fadeTimer) {
+    clearInterval(fadeTimer);
+    fadeTimer = null;
+  }
+}
+
+function fadeInAudio() {
+  stopFade();
+  if (!bgm || paused) return;
+  if (bgm.volume >= 0.85) {
+    bgm.volume = 0.85;
+    return;
+  }
+  if (bgm.volume < 0.08) bgm.volume = 0.08;
+  fadeTimer = setInterval(() => {
+    if (paused || bgm.paused) {
+      stopFade();
+      return;
+    }
+    if (bgm.volume < 0.85) bgm.volume = Math.min(0.85, bgm.volume + 0.055);
+    else stopFade();
+  }, 55);
+}
+
+function startMusic(restart = false) {
+  if (!bgm || paused) return;
+  if (restart) bgm.currentTime = 0;
+  bgm.muted = false;
+  if (bgm.paused) {
+    if (audioStarting) return;
+    audioStarting = true;
+    bgm.volume = 0;
+    const p = bgm.play();
+    if (p && p.then) {
+      p.then(() => {
+        audioStarting = false;
+        if (!paused) fadeInAudio();
+        else bgm.pause();
+      }).catch(() => {
+        audioStarting = false;
+        if (paused) return;
+        // Fallback if browser blocks unmuted autoplay: start muted, unmute on first gesture
+        bgm.muted = true;
+        bgm.play().catch(() => {});
+      });
+    } else {
+      audioStarting = false;
+      fadeInAudio();
+    }
+  } else if (bgm.volume < 0.85) {
+    fadeInAudio();
+  }
+}
+
+function unlockAudio() {
+  if (!bgm || paused) return;
+  if (bgm.muted || bgm.paused) {
+    bgm.muted = false;
+    if (bgm.paused) startMusic(false);
+    else fadeInAudio();
+  }
+  if (!bgm.paused && !bgm.muted) {
+    removeEventListener('pointerdown', unlockAudio);
+    removeEventListener('touchstart', unlockAudio);
+    removeEventListener('click', unlockAudio);
+    removeEventListener('keydown', unlockAudio);
+  }
+}
+addEventListener('pointerdown', unlockAudio);
+addEventListener('touchstart', unlockAudio, { passive: true });
+addEventListener('click', unlockAudio);
+addEventListener('keydown', unlockAudio);
+
+// Attempt immediate autoplay on load
+startMusic(false);
+
+function replayReveal() {
+  revealT = 0;
+  paused = false;
+  replayBtn.blur();
+  startMusic(true);
+}
+replayBtn.addEventListener('click', replayReveal);
+addEventListener('keydown', e => {
+  if (e.key === ' ') {
+    if (document.activeElement === replayBtn) replayBtn.blur();
+    paused = !paused;
+    if (bgm) {
+      if (paused) {
+        stopFade();
+        bgm.pause();
+      } else {
+        startMusic(false);
+      }
+    }
+    e.preventDefault();
+  }
+  if (e.key === 'r' || e.key === 'R') replayReveal();
+});
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!paused) {
+    t += dt;
+    revealT = Math.min(1, revealT + dt / 4.2);
+  }
+  mouse.x += (mouse.tx - mouse.x) * 0.05;
+  mouse.y += (mouse.ty - mouse.y) * 0.05;
+
+  const ay = Math.sin(t * 0.23) * 0.08 + mouse.x * 0.26;
+  const ax = Math.sin(t * 0.17 + 1) * 0.035 + mouse.y * 0.15;
+  const cy = Math.cos(ay), sy = Math.sin(ay);
+  const cx = Math.cos(ax), sx = Math.sin(ax);
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+
+  gl.depthMask(true);
+  gl.clearColor(0.043, 0.020, 0.031, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  if (B) {
+    const f = Math.min(3.85, 6 * asp / 2.04);
+    const cellWorld = WORLD_H / gridRows;
+    const cellPx = cellWorld * (f / 6.0) * (cv.height * 0.5);
+    const ps = Math.max(2.0, cellPx * 1.48);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.uniformMatrix3fv(U.uR, false, R);
+    gl.uniform1f(U.uT, t);
+    gl.uniform1f(U.uAsp, asp);
+    gl.uniform1f(U.uF, f);
+    gl.uniform1f(U.uPs, ps);
+    gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+    gl.uniform1f(U.uReveal, revealT);
+
+    // 1. Portrait & particle point cloud
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    gl.uniform1f(U.uAlpha, 1.0);
+    gl.uniform1f(U.uBias, 0.0);
+    gl.uniform1f(U.uIsHair, 0.0);
+    bind(B.pts);
+    gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+    // 2. Delicate contour & constellation threads
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniform1f(U.uAlpha, 0.14);
+    gl.uniform1f(U.uIsHair, 0.0);
+    bind(B.conn);
+    gl.drawArrays(gl.LINES, 0, B.conn.n);
+
+    // 3. Animated hair wisps
+    gl.uniform1f(U.uAlpha, 0.42);
+    gl.uniform1f(U.uBias, 0.004);
+    gl.uniform1f(U.uIsHair, 1.0);
+    bind(B.hair);
+    gl.drawArrays(gl.LINES, 0, B.hair.n);
+  }
+  requestAnimationFrame(frameLoop);
+}
+
+const img = new Image();
+img.decoding = 'async';
+img.onload = () => {
+  buildSceneFromPortrait(img);
+  B = { pts: buf(PTS), hair: buf(HAIR), conn: buf(CONN) };
+  last = performance.now();
+  startMusic(false);
+  setTimeout(() => hud.classList.add('visible'), 1800);
+  requestAnimationFrame(frameLoop);
+};
+img.src = 'portrait.jpg';
+</script>
+</body>
+</html>
